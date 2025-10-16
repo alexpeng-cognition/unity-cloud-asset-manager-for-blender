@@ -204,6 +204,45 @@ def _publish_thumbnail_to_asset(temp_dir: str, org_id: str, project_id: str, ass
     uc_asset_manager.publish_payload(org_id, project_id, asset_id, version, "Preview", "thumbnail", temp_thumbnail_file)
 
 
+def _detect_changes_for_asset(org_id: str, project_id: str, asset_id: str, version: str, file_name: str, embed_textures: bool):
+    """
+    Detect changes between current scene and previous asset version.
+    
+    Returns:
+        Tuple of (success: bool, change_summary: str, has_changes: bool)
+    """
+    from . import uc_change_detector
+    
+    temp_dir = tempfile.mkdtemp()
+    try:
+        current_fbx_path = os.path.join(temp_dir, f"{file_name}_current.fbx")
+        previous_fbx_path = os.path.join(temp_dir, f"{file_name}_previous.fbx")
+        
+        path_mode = 'COPY' if embed_textures else 'AUTO'
+        bpy.ops.export_scene.fbx(filepath=current_fbx_path, path_mode=path_mode, embed_textures=embed_textures)
+        
+        success = uc_asset_manager.download_asset_file(
+            org_id, project_id, asset_id, version, "Source", previous_fbx_path
+        )
+        
+        if not success:
+            return (False, "⚠️ Could not download previous version for comparison", False)
+        
+        change_report = uc_change_detector.detect_fbx_changes(current_fbx_path, previous_fbx_path)
+        
+        if not change_report.comparison_successful:
+            return (False, change_report.error_message or "Comparison failed", False)
+        
+        summary = uc_change_detector.generate_change_summary(change_report)
+        
+        return (True, summary, change_report.has_significant_changes)
+        
+    except Exception as e:
+        return (False, f"⚠️ Change detection error: {str(e)}", False)
+    finally:
+        shutil.rmtree(temp_dir)
+
+
 ############### Defining the menus & operators
 
 class LoginOperator(bpy.types.Operator):
@@ -229,6 +268,52 @@ class LogoutOperator(bpy.types.Operator):
             global_previous_project_id = None
             global_previous_asset_id = None
             global_previous_asset_version_id = None
+        return {'FINISHED'}
+
+
+class DetectChangesOperator(bpy.types.Operator):
+    bl_idname = "uc_addon.detect_changes"
+    bl_label = "Detect Changes"
+    bl_description = "Detect changes between current scene and selected asset version"
+    
+    def execute(self, context):
+        upload_op = context.window_manager.operator_properties_last("uc_addon.addon_dialog")
+        
+        if upload_op.asset_dropdown == CREATE_NEW_ASSET_VALUE:
+            upload_op.change_summary = "⚠️ Cannot detect changes for new assets"
+            upload_op.changes_detected = False
+            return {'FINISHED'}
+        
+        if not upload_op.version_dropdown:
+            upload_op.change_summary = "⚠️ No version selected"
+            upload_op.changes_detected = False
+            return {'FINISHED'}
+        
+        upload_op.detecting_changes = True
+        upload_op.change_summary = "⏳ Detecting changes..."
+        
+        try:
+            success, summary, has_changes = _detect_changes_for_asset(
+                upload_op.org_dropdown,
+                upload_op.project_dropdown,
+                upload_op.asset_dropdown,
+                upload_op.version_dropdown,
+                upload_op.name_input.strip(),
+                upload_op.embed_textures
+            )
+            
+            upload_op.change_summary = summary
+            upload_op.changes_detected = has_changes
+            upload_op.show_changes = True
+            upload_op.comparison_successful = success
+            
+        except Exception as e:
+            upload_op.change_summary = f"⚠️ Error: {str(e)}"
+            upload_op.changes_detected = False
+            upload_op.comparison_successful = False
+        finally:
+            upload_op.detecting_changes = False
+        
         return {'FINISHED'}
 
 
@@ -279,6 +364,26 @@ class UploadOperator(bpy.types.Operator):
     embed_textures: bpy.props.BoolProperty(name="Embed textures",
                                            description="Embed texture in exported model and set path mode to COPY.",
                                            default=True)
+    
+    show_changes: bpy.props.BoolProperty(name="Show changes",
+                                        description="Show detected changes between current and previous version",
+                                        default=False)
+    
+    change_summary: bpy.props.StringProperty(name="Change summary",
+                                            description="Summary of detected changes",
+                                            default="")
+    
+    changes_detected: bpy.props.BoolProperty(name="Changes detected",
+                                            description="Whether changes have been detected",
+                                            default=False)
+    
+    detecting_changes: bpy.props.BoolProperty(name="Detecting changes",
+                                             description="Whether change detection is in progress",
+                                             default=False)
+    
+    comparison_successful: bpy.props.BoolProperty(name="Comparison successful",
+                                                  description="Whether change comparison was successful",
+                                                  default=False)
 
     def execute(self, context):
         try:
@@ -345,6 +450,23 @@ class UploadOperator(bpy.types.Operator):
 
                 if self.asset_dropdown != CREATE_NEW_ASSET_VALUE and len(global_asset_versions_items) > 0:
                     layout.prop(self, "version_dropdown", text="Version")
+                    
+                    layout.separator()
+                    
+                    row = layout.row()
+                    row.operator(DetectChangesOperator.bl_idname, text="Detect Changes")
+                    
+                    if self.show_changes and self.change_summary:
+                        box = layout.box()
+                        
+                        lines = self.change_summary.split('\n')
+                        for line in lines:
+                            box.label(text=line)
+                        
+                        if not self.changes_detected and self.comparison_successful:
+                            layout.label(text="⚠️ No significant changes detected", icon='INFO')
+                    
+                    layout.separator()
 
                 layout.prop(self, "name_input", text="Asset name")
                 layout.prop(self, "description_input", text="Asset description")
@@ -376,7 +498,7 @@ bl_info = {
     "category": "Import-Export"
 }
 
-classes = (DispatcherMenu, UploadOperator, LoginOperator, LogoutOperator)
+classes = (DispatcherMenu, UploadOperator, LoginOperator, LogoutOperator, DetectChangesOperator)
 
 
 def draw_func(self, context):
