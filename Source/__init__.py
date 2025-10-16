@@ -3,6 +3,7 @@ import tempfile
 import os.path
 import shutil
 from typing import List
+from datetime import datetime
 from bpy.types import Menu
 from .uc_wheel_installation import install_unity_cloud
 
@@ -31,6 +32,26 @@ global_previous_org_id = None
 global_previous_project_id = None
 global_previous_asset_id = None
 global_previous_asset_version_id = None
+
+global_failed_uploads = []
+global_upload_in_progress = False
+
+
+############### Data classes
+
+class FailedUpload:
+    def __init__(self, org_id, project_id, asset_id, name, description, 
+                 tags, collection, embed_textures, error_message, timestamp):
+        self.org_id = org_id
+        self.project_id = project_id
+        self.asset_id = asset_id
+        self.name = name
+        self.description = description
+        self.tags = tags
+        self.collection = collection
+        self.embed_textures = embed_textures
+        self.error_message = error_message
+        self.timestamp = timestamp
 
 
 ############### Blender hooks
@@ -225,10 +246,76 @@ class LogoutOperator(bpy.types.Operator):
         try:
             uc_asset_manager.logout()
         finally:
+            global global_previous_org_id, global_previous_project_id, global_previous_asset_id, global_previous_asset_version_id, global_failed_uploads
             global_previous_org_id = None
             global_previous_project_id = None
             global_previous_asset_id = None
             global_previous_asset_version_id = None
+            global_failed_uploads.clear()
+        return {'FINISHED'}
+
+
+class RetryUploadOperator(bpy.types.Operator):
+    bl_idname = "uc_addon.retry_upload"
+    bl_label = "Retry Failed Upload"
+    bl_description = "Retry a previously failed upload"
+    
+    upload_index: bpy.props.IntProperty()
+    
+    def execute(self, context):
+        global global_failed_uploads
+        
+        if self.upload_index >= len(global_failed_uploads):
+            self.report({'ERROR'}, "Invalid upload index")
+            return {'CANCELLED'}
+        
+        failed_upload = global_failed_uploads[self.upload_index]
+        
+        try:
+            name = failed_upload.name
+            tags = failed_upload.tags
+            collection = failed_upload.collection
+            
+            if failed_upload.asset_id is None:
+                asset = uc_asset_manager.create_asset(failed_upload.org_id, failed_upload.project_id, name)
+            else:
+                _refresh_asset_versions(self, failed_upload.org_id, failed_upload.project_id, failed_upload.asset_id)
+                if len(global_asset_versions_items) > 0:
+                    version_id = global_asset_versions_items[0][0]
+                    asset = uc_asset_manager.create_asset_version(failed_upload.org_id, failed_upload.project_id,
+                                                                  failed_upload.asset_id, version_id)
+                else:
+                    self.report({'ERROR'}, "No versions found for asset")
+                    return {'CANCELLED'}
+            
+            uc_asset_manager.update_asset(failed_upload.org_id, failed_upload.project_id, asset.id, asset.version, name,
+                                          failed_upload.description, tags, collection)
+            _publish_content_to_asset(failed_upload.org_id, failed_upload.project_id, asset.id, asset.version, name,
+                                      failed_upload.embed_textures)
+            
+            uc_asset_manager.freeze_asset(failed_upload.org_id, failed_upload.project_id, asset.id, asset.version)
+            
+            uc_asset_manager.open_asset_details(failed_upload.org_id, failed_upload.project_id, asset.id, asset.version)
+            
+            global_failed_uploads.pop(self.upload_index)
+            self.report({'INFO'}, "Upload retry successful")
+            return {'FINISHED'}
+        except Exception as e:
+            self.report({'WARNING'}, f"Retry failed: {str(e)}")
+            return {'CANCELLED'}
+
+
+class ClearFailedUploadOperator(bpy.types.Operator):
+    bl_idname = "uc_addon.clear_failed_upload"
+    bl_label = "Clear Failed Upload"
+    
+    upload_index: bpy.props.IntProperty()
+    
+    def execute(self, context):
+        global global_failed_uploads
+        
+        if self.upload_index < len(global_failed_uploads):
+            global_failed_uploads.pop(self.upload_index)
         return {'FINISHED'}
 
 
@@ -302,8 +389,24 @@ class UploadOperator(bpy.types.Operator):
             uc_asset_manager.freeze_asset(self.org_dropdown, self.project_dropdown, asset.id, asset.version)
 
             uc_asset_manager.open_asset_details(self.org_dropdown, self.project_dropdown, asset.id, asset.version)
-        except Exception:
-            self.report({'WARNING'}, "Failed to upload asset to Unity Cloud Asset Manager")
+        except Exception as e:
+            global global_failed_uploads
+            
+            failed_upload = FailedUpload(
+                org_id=self.org_dropdown,
+                project_id=self.project_dropdown,
+                asset_id=self.asset_dropdown if self.asset_dropdown != CREATE_NEW_ASSET_VALUE else None,
+                name=self.name_input.strip(),
+                description=self.description_input,
+                tags=self.tags_input.split(),
+                collection=self.collection_dropdown if self.collection_dropdown != NO_COLLECTION_VALUE else None,
+                embed_textures=self.embed_textures,
+                error_message=str(e),
+                timestamp=datetime.now()
+            )
+            global_failed_uploads.append(failed_upload)
+            
+            self.report({'WARNING'}, f"Failed to upload asset: {str(e)}")
             raise
         finally:
             global global_previous_org_id, global_previous_project_id, global_previous_asset_id, global_previous_asset_version_id
@@ -353,6 +456,34 @@ class UploadOperator(bpy.types.Operator):
                 layout.prop(self, "embed_textures", text="Embed textures")
 
 
+class FailedUploadsPanel(bpy.types.Panel):
+    bl_idname = "VIEW3D_PT_failed_uploads"
+    bl_label = "Failed Uploads"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'Unity Cloud'
+    
+    @classmethod
+    def poll(cls, context):
+        return len(global_failed_uploads) > 0 and uc_asset_manager.is_logged_in()
+    
+    def draw(self, context):
+        layout = self.layout
+        
+        for idx, failed_upload in enumerate(global_failed_uploads):
+            box = layout.box()
+            box.label(text=f"Asset: {failed_upload.name}", icon='ERROR')
+            box.label(text=f"Error: {failed_upload.error_message[:50]}...")
+            box.label(text=f"Time: {failed_upload.timestamp.strftime('%Y-%m-%d %H:%M')}")
+            
+            row = box.row()
+            retry_op = row.operator(RetryUploadOperator.bl_idname, text="Retry", icon='FILE_REFRESH')
+            retry_op.upload_index = idx
+            
+            clear_op = row.operator(ClearFailedUploadOperator.bl_idname, text="Clear", icon='X')
+            clear_op.upload_index = idx
+
+
 class DispatcherMenu(Menu):
     bl_idname = "VIEW3D_MT_UC_dispatcher"
     bl_label = "Unity Cloud"
@@ -362,6 +493,12 @@ class DispatcherMenu(Menu):
 
         if uc_asset_manager.is_logged_in():
             layout.operator(UploadOperator.bl_idname, text=UploadOperator.bl_label)
+            
+            if len(global_failed_uploads) > 0:
+                row = layout.row()
+                row.alert = True
+                row.label(text=f"{len(global_failed_uploads)} Failed Upload(s)", icon='ERROR')
+            
             layout.operator(LogoutOperator.bl_idname, text=LogoutOperator.bl_label)
         else:
             layout.operator(LoginOperator.bl_idname, text=LoginOperator.bl_label)
@@ -376,7 +513,15 @@ bl_info = {
     "category": "Import-Export"
 }
 
-classes = (DispatcherMenu, UploadOperator, LoginOperator, LogoutOperator)
+classes = (
+    DispatcherMenu, 
+    UploadOperator, 
+    LoginOperator, 
+    LogoutOperator,
+    RetryUploadOperator,
+    ClearFailedUploadOperator,
+    FailedUploadsPanel
+)
 
 
 def draw_func(self, context):
